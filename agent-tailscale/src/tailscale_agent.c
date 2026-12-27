@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -106,6 +107,7 @@ static GIOChannel *g_run_chan = NULL;
 static char  g_profile_name[128] = "";
 static char  g_state[32] = "disconnected";
 static char  g_last_error[256] = "";
+static int   g_signing_in = 0;     /* the sign-in popup (or its wait message) is up */
 
 /* A disconnect whose reply we defer until the runner actually exits (replying
  * early makes the VPN app show a spurious "Disconnect Failure"). */
@@ -153,6 +155,19 @@ static const char *field_value(struct json_object *fields, const char *id,
     if (v && json_object_is_type(v, json_type_string))
         return json_object_get_string(v);
     return dflt;
+}
+
+/* A text field with surrounding whitespace removed. Pasting on webOS readily
+ * picks up a stray space that is invisible in the form but breaks the value. */
+static void field_value_trim(struct json_object *fields, const char *id,
+                             const char *dflt, char *out, size_t outsz)
+{
+    const char *s = field_value(fields, id, dflt);
+    if (!s) s = "";
+    while (isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    snprintf(out, outsz, "%.*s", (int)n, s);
 }
 
 /* Checkboxes may come back as a real boolean, an int, or a string depending on
@@ -241,13 +256,12 @@ static struct json_object *build_form(struct json_object *seed)
 {
     struct json_object *fields = json_object_new_array();
 
-    /* Generated in the Tailscale admin console under Settings -> Keys (or
-     * `headscale preauthkeys create`). Interactive browser login is not viable
-     * on this device, so a key is how we authenticate. Leave BLANK to read it
-     * from AUTHKEY_FILE instead -- far kinder than typing 50 characters on a
-     * touchscreen (see resolve_authkey). */
+    /* Optional. Without one the runner shows a sign-in link + QR code to open on
+     * a phone or computer. A key (Tailscale admin console, Settings -> Keys, or
+     * `headscale preauthkeys create`) is still handy for unattended setup, and
+     * can also be read from AUTHKEY_FILE (see resolve_authkey). */
     json_object_array_add(fields,
-        mk_pass("tsAuthKey", "Auth key (blank = use key file)",
+        mk_pass("tsAuthKey", "Auth key (optional)",
                 field_value(seed, "tsAuthKey", "")));
 
     json_object_array_add(fields,
@@ -315,6 +329,12 @@ static void notify_state(const char *state)
         json_object_object_add(o, "vpnProfileName",
                                json_object_new_string(g_profile_name));
     json_object_object_add(o, "state", json_object_new_string(state));
+    /* Signed in: take the QR code off the screen. VpnApp.js closes the banner
+     * on any status message carrying this key. */
+    if (g_signing_in && strcmp(state, "connected") == 0)
+        json_object_object_add(o, "bannerResponseReceived",
+                               json_object_new_boolean(1));
+    if (strcmp(state, "connecting") != 0) g_signing_in = 0;
     const char *s = json_object_to_json_string(o);
     agent_log("notify_state: %s", s);
     g_notify(s);
@@ -330,7 +350,7 @@ static void notify_state(const char *state)
  *  profile form by accident. This is our only way to tell the user *why*
  *  a connection failed; otherwise the UI silently returns to "disconnected".
  * ------------------------------------------------------------------ */
-static void show_banner(const char *msg)
+static void send_banner(const char *msg, int secret)
 {
     if (!g_send_msg || !msg || !*msg) return;
 
@@ -341,9 +361,47 @@ static void show_banner(const char *msg)
         json_object_object_add(o, "vpnProfileName",
                                json_object_new_string(g_profile_name));
     const char *s = json_object_to_json_string(o);
-    agent_log("show_banner: %s", s);
+    agent_log("show_banner: %s", secret ? "(sign-in link)" : s);
     g_send_msg(s);
     json_object_put(o);
+}
+
+static void show_banner(const char *msg) { send_banner(msg, 0); }
+
+/* `args` is "<url> [<data:image/png;base64,...>]" from the runner, which has
+ * already checked both against a strict character set -- needed because
+ * BannerDialog renders its message as HTML. The dialog is 500px wide with a
+ * 200px-high scroll area, hence the side-by-side layout. */
+static void show_login(const char *args)
+{
+    char *url = strdup(args);
+    if (!url) return;
+    char *qr = strchr(url, ' ');
+    if (qr) { *qr++ = 0; while (*qr == ' ') qr++; }
+
+    size_t cap = strlen(args) * 2 + 1024;
+    char *html = malloc(cap);
+    if (html) {
+        const char *shown = strstr(url, "://");
+        shown = shown ? shown + 3 : url;
+        int n = snprintf(html, cap, "<table><tr>");
+        if (qr && *qr)
+            n += snprintf(html + n, cap - n,
+                          "<td><img width=\"180\" height=\"180\" src=\"%s\"></td>", qr);
+        snprintf(html + n, cap - n,
+                 "<td style=\"padding-left:12px;vertical-align:top\">"
+                 "<b>Sign in to Tailscale</b><br>%s"
+                 "<br><b style=\"word-break:break-all\">%s</b><br><br>"
+                 "This TouchPad connects once you approve it. "
+                 "Scan before tapping Continue, which hides this code.</td></tr></table>",
+                 qr && *qr ? "Scan with your phone, or open this on any computer:"
+                           : "Open this on your phone or computer:",
+                 shown);
+        g_signing_in = 1;
+        send_banner(html, 1);
+        free(html);
+    }
+    free(url);
 }
 
 /* ------------------------------------------------------------------ *
@@ -385,14 +443,15 @@ static void put_shell_var(FILE *f, const char *key, const char *val)
 static void effective_login_server(const char *host, struct json_object *fields,
                                    char *out, size_t outsz)
 {
-    const char *explicit_ls = field_value(fields, "tsLoginServer", "");
+    char explicit_ls[256];
+    field_value_trim(fields, "tsLoginServer", "", explicit_ls, sizeof explicit_ls);
     out[0] = 0;
 
     if (host && *host)
         agent_log("effective_login_server: ignoring vpnHost='%s' "
                   "(Tailscale needs no server; use the Login server field)", host);
 
-    if (!explicit_ls || !*explicit_ls)
+    if (!*explicit_ls)
         return;                      /* blank -> Tailscale's control plane */
 
     if (strncmp(explicit_ls, "http://", 7) == 0 ||
@@ -406,10 +465,20 @@ static void effective_login_server(const char *host, struct json_object *fields,
  * the literal key, or a "file:<path>" reference. Returns 0 if nothing usable. */
 static int resolve_authkey(struct json_object *fields, char *out, size_t outsz)
 {
-    const char *k = field_value(fields, "tsAuthKey", "");
+    char k[512];
+    field_value_trim(fields, "tsAuthKey", "", k, sizeof k);
     out[0] = 0;
 
-    if (k && *k) {
+    /* A key pasted from a wrapped e-mail can have whitespace in the middle. Keys
+     * never contain any, but a path might, so leave paths alone. */
+    if (k[0] != '/' && strncmp(k, "file:", 5) != 0) {
+        char *w = k;
+        for (const char *r = k; *r; r++)
+            if (!isspace((unsigned char)*r)) *w++ = *r;
+        *w = 0;
+    }
+
+    if (*k) {
         if (strncmp(k, "file:", 5) == 0) {          /* already a file ref */
             snprintf(out, outsz, "%s", k);
         } else if (k[0] == '/') {                   /* bare path -> file ref */
@@ -434,8 +503,9 @@ static int write_config(const char *host, struct json_object *fields)
 
     char authkey[512];
     resolve_authkey(fields, authkey, sizeof authkey);
-    const char *hostname = field_value(fields, "tsHostname", default_hostname());
-    const char *exitnode = field_value(fields, "tsExitNode", "");
+    char hostname[128], exitnode[256];
+    field_value_trim(fields, "tsHostname", default_hostname(), hostname, sizeof hostname);
+    field_value_trim(fields, "tsExitNode", "", exitnode, sizeof exitnode);
     int accept_routes    = field_bool(fields, "tsAcceptRoutes", 1);
     int accept_dns       = field_bool(fields, "tsAcceptDns", 1);
 
@@ -449,7 +519,7 @@ static int write_config(const char *host, struct json_object *fields)
     }
     fprintf(f, "# generated by %s -- do not edit\n", AGENT_ID);
     put_shell_var(f, "TS_AUTHKEY",      authkey);
-    put_shell_var(f, "TS_HOSTNAME",     hostname && *hostname ? hostname : default_hostname());
+    put_shell_var(f, "TS_HOSTNAME",     *hostname ? hostname : default_hostname());
     put_shell_var(f, "TS_LOGIN_SERVER", login_server);
     put_shell_var(f, "TS_EXIT_NODE",    exitnode);
     fprintf(f, "TS_ACCEPT_ROUTES=%d\n", accept_routes ? 1 : 0);
@@ -501,9 +571,23 @@ static void answer_deferred_disconnect(void)
 static void handle_line(gchar *line, gsize len)
 {
     if (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[len - 1] = 0;
-    agent_log("run: %s", line);
 
     const char *p;
+    /* Before logging: whoever opens the link can claim this device. */
+    if (strncmp(line, "TSAGENT-LOGIN: ", 15) == 0) {
+        show_login(line + 15);
+        return;
+    }
+    if (strncmp(line, "TSAGENT-WAIT:", 13) == 0) {
+        /* Replaced in place by the QR code, or closed once connected. */
+        g_signing_in = 1;
+        show_banner("<b>Getting your sign-in code&hellip;</b><br><br>"
+                    "This can take up to a minute. Have your phone or computer "
+                    "ready: a QR code and a link will appear here.");
+        return;
+    }
+    if (strstr(line, "AuthURL is ")) return;     /* tailscaled logs it too */
+    agent_log("run: %s", line);
     if ((p = strstr(line, "TSAGENT-STATE:")) != NULL) {
         p += strlen("TSAGENT-STATE:");
         while (*p == ' ') p++;
@@ -676,22 +760,11 @@ static void op_connect(void *token, const char *params_json, vpn_response_cb cb)
         goto done;
     }
 
-    /* A saved profile with no auth key can't authenticate: interactive login
-     * needs a browser the device doesn't have. Re-open the form instead of
-     * failing obscurely. A blank field is fine if AUTHKEY_FILE exists. */
-    {
-        char probe[512];
-        if (!resolve_authkey(fields, probe, sizeof probe)) {
-            agent_log("op_connect: no auth key (and no %s) -> re-prompting",
-                      AUTHKEY_FILE);
-            prompt_for_profile(pname, host, fields);
-            if (cb) cb(token, 0, RSP_NEED_CREDS, NULL);
-            goto done;
-        }
-    }
-
+    /* No auth key is fine: a registered device doesn't need one, and a new one
+     * gets a sign-in link from the runner. */
     snprintf(g_profile_name, sizeof g_profile_name, "%s", pname);
     g_last_error[0] = 0;
+    g_signing_in = 0;
 
     if (!file_exists(RUN_SCRIPT)) {
         agent_log("op_connect: runner missing at %s", RUN_SCRIPT);
@@ -744,13 +817,21 @@ static void op_get_connection_details(void *token, vpn_response_cb cb)
 static void op_handle_ui_prompt_response(void *token, const char *params_json,
                                          vpn_response_cb cb)
 {
-    agent_log("op_handle_ui_prompt_response: %s",
-              params_json ? params_json : "(null)");
     struct json_object *params = parse_params(params_json);
+    /* The app echoes the banner text back, sign-in link included: don't log it. */
+    struct json_object *ok = jobj_get(params, "isOk");
+    int declined = ok && json_object_is_type(ok, json_type_boolean) &&
+                   !json_object_get_boolean(ok);
+    agent_log("op_handle_ui_prompt_response: signing_in=%d declined=%d",
+              g_signing_in, declined);
     const char *btn = jstr(params, "buttonId", "");
     if (strcmp(btn, "backButton") == 0) {
         kill_runner();
         notify_state("disconnected");
+    } else if (declined && g_signing_in) {
+        /* Cancel on the sign-in banner. The runner reports "disconnected" once
+         * it has torn everything down. (Continue just hides the banner.) */
+        kill_runner();
     }
     if (cb) cb(token, 0, RSP_OK, NULL);
     if (params) json_object_put(params);

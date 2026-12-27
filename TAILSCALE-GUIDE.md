@@ -19,8 +19,8 @@ routes and MagicDNS.
 | Reaching other machines | whatever the Pi routes | every device on your tailnet |
 | Roaming onto hotel Wi-Fi | works | works, and NAT traversal usually still finds a direct path |
 
-The catch: you sign in with a **pre-generated auth key** rather than the usual
-browser login (see *Why a key?* below).
+Signing in happens on your phone or computer: the TouchPad shows a QR code and a
+link, you approve it there, and the TouchPad connects.
 
 ---
 
@@ -39,55 +39,42 @@ system OpenSSL is simply not involved.
 
 ---
 
-## Part 1 — Create an auth key
+## Signing in
 
-1. On a phone or computer, open the [Tailscale admin
-   console](https://login.tailscale.com/admin/settings/keys) →
-   **Settings → Keys**.
-2. **Generate auth key**.
-   - Leave **Ephemeral** *off* — an ephemeral node disappears when it goes
-     offline, which is not what you want for a tablet.
-   - **Reusable** is worth ticking. If you ever reinstall the app you'll need
-     to authenticate again, and a reusable key saves a trip back here.
-3. Copy the `tskey-auth-…` string.
+**You don't need to prepare anything.** The first time you connect, the TouchPad
+shows a QR code and a short link (allow up to a minute for it to appear). Scan the code with your phone, or type the link
+into any computer's browser, sign in to Tailscale and approve the device. The
+TouchPad connects by itself a few seconds later.
 
-### Why a key, and not the normal sign-in?
+(The TouchPad's own browser is from 2009 and can't display that page, which is
+why the approval happens on another device.)
 
-Signing in to Tailscale normally means approving it on a web consent screen.
-The TouchPad's browser engine is from 2009 and cannot render a modern one — it
-goes blank at the "Approve" step. (The same reason the webOS Archive community
-uses an [OAuth broker](https://github.com/webOSArchive/oauth-broker-for-webos)
-for other apps.)
+You do this **once**. The device then has its own login and reconnects without
+asking. You'll only see the code again if:
 
-An auth key sidesteps the browser entirely: the device proves who it is with
-the key, and Tailscale's control plane — which the device *can* reach, over
-TLS 1.3 — does the rest.
+- the device's login expires: Tailscale's default is **180 days**. To turn that
+  off, open the [admin console](https://login.tailscale.com/admin/machines) →
+  the TouchPad's **⋯** menu → **Disable key expiry**. If you lose the tablet,
+  remove it on that same page;
+- you uninstall the app, or remove the device from your tailnet.
 
-You only need the key **once**. After the device registers, its identity lives
-in its own state file and the key is never consulted again.
+### Optional: use an auth key instead
 
----
+A key lets the device register without the approval step. Create one in the
+[admin console](https://login.tailscale.com/admin/settings/keys) → **Settings →
+Keys → Generate auth key**, leaving **Ephemeral** *off*. Then either paste it into
+the **Auth key** box, or save it as `tailscale-authkey.txt` at the top level of
+the TouchPad's USB drive and leave the box empty.
 
-## Part 2 — Get the key onto the TouchPad
-
-Typing 50 random characters on a touchscreen is miserable. Pick whichever suits
-you:
-
-**A. Via USB (recommended).** Connect the TouchPad, choose **USB Drive** mode,
-and save the key as a plain text file named `tailscale-authkey.txt` at the top
-level of the drive. Then leave the **Auth key** box *empty* in Part 4 and the
-agent will read it from there.
-
-**B. E-mail it to yourself**, open it on the device, and paste into the Auth
-key box.
-
-**C. Type it in.** It works, it's just tedious.
-
-With option A you can delete the file once you've connected successfully.
+Auth keys last 90 days at most, but that only limits how long the key can *add*
+devices. It doesn't disconnect a device that is already registered, so there is
+no need to issue a new one every 90 days. The key is only used when the device
+has no valid login of its own, and you can delete the file afterwards. If the key
+turns out to be expired or already used, you get the QR code instead.
 
 ---
 
-## Part 3 — Install the agent
+## Part 1 — Install the agent
 
 ### Option A (recommended): the `.ipk`
 
@@ -116,7 +103,7 @@ for how to build the Tailscale binary itself.
 
 ---
 
-## Part 4 — Create the profile on the device
+## Part 2 — Create the profile on the device
 
 **Settings → VPN → Add Profile**
 
@@ -124,14 +111,14 @@ for how to build the Tailscale binary itself.
 |---|---|
 | **Connection Type** | Tailscale |
 | **VPN Server** | anything, e.g. `tailscale` |
-| **Auth key** | your `tskey-auth-…`, or leave blank to use the file from Part 2 |
+| **Auth key** | leave blank to sign in with the QR code, or paste a `tskey-auth-…` |
 | **Device name** | defaults to the TouchPad's hostname; this is how it appears in your tailnet |
 | **Login server** | blank for Tailscale; your server's URL for Headscale |
 | **Exit node** | blank for a split tunnel (see below) |
 | **Accept subnet routes** | leave ticked |
 | **Use Tailscale DNS** | leave ticked |
 
-Then **Save & Connect**.
+Then **Save & Connect**, and approve the device with the QR code or link.
 
 ### About that "VPN Server" box
 
@@ -164,7 +151,9 @@ agent's lines and the connection script's.
 
 | Symptom | Cause / fix |
 |---|---|
-| "Auth key missing, expired, or already used" | Non-reusable keys are single-use, and keys expire (90 days max). Generate a new one. |
+| "Sign-in timed out" | The code wasn't approved within 10 minutes. Connect again for a new one. |
+| "No answer from Tailscale" | The TouchPad couldn't reach the login server. Check the Wi-Fi, including any hotel sign-in page. |
+| A QR code appears even though you set an auth key | The key was refused: expired, already used, or mistyped. Use the code, or generate a new key. |
 | Connects, but private hostnames don't resolve | Tick **Use Tailscale DNS**. That points the device's resolver at Tailscale, so lookups follow the tunnel. |
 | Connects, but can't reach a LAN behind a subnet router | Tick **Accept subnet routes**, and make sure the route is approved in the admin console. |
 | Exit node selected and everything stops working | Reverse-path filtering. The agent sets it to loose mode automatically; if you've hardened `rp_filter` yourself, that's the culprit. |
@@ -173,11 +162,18 @@ agent's lines and the connection script's.
 
 ---
 
+## Uninstalling
+
+Disconnect first, then remove the app with **Preware** or **WebOS Quick Install**.
+The launcher offers no Delete button for it on purpose: deleting from there skips
+the clean-up step and leaves a broken Tailscale entry in Settings → VPN. Afterwards,
+remove the device from your Tailscale admin console.
+
+---
+
 ## Known limitations
 
 - **No auto-connect at boot.** Reconnect from Settings → VPN after a restart.
-- **You must supply an auth key.** Browser-based sign-in can't work on this
-  device (see Part 1).
 - **IPv6 is not available.** webOS 3.0.5's kernel has no IPv6 stack, so the
   tunnel is IPv4-only. Tailscale detects this and carries on.
 - **Reinstalling the app resets the node's identity**, since its state lives in

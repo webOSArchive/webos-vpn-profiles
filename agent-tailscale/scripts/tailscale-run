@@ -8,13 +8,14 @@
 # session. Killing it (SIGTERM) tears the tunnel down cleanly.
 #
 # Usage:  tailscale-run <conf-file>
-# The conf file is sourced and defines (all optional except TS_AUTHKEY on a
-# first-ever login):
+# The conf file is sourced and defines (all optional; with no usable TS_AUTHKEY
+# a new device signs in by QR code / link instead):
 #   TS_AUTHKEY TS_LOGIN_SERVER TS_EXIT_NODE TS_HOSTNAME
 #   TS_ACCEPT_ROUTES TS_ACCEPT_DNS   (1/0)
 #
-# Lines beginning "TSAGENT-STATE:" / "TSAGENT-ERROR:" are the contract with the
-# agent's stdout parser. tailscaled's own log is also passed through, so the
+# Lines beginning "TSAGENT-STATE:" / "TSAGENT-ERROR:" / "TSAGENT-WAIT:" /
+# "TSAGENT-LOGIN:" are the
+# contract with the agent's stdout parser. tailscaled's own log is also passed through, so the
 # agent additionally sees "Switching ipn state ... -> Running".
 
 CONF="$1"
@@ -49,6 +50,7 @@ CLIENT_RESOLV=/tmp/resolv.conf.default     # what /etc/resolv.conf points at
 DNS_BACKUP="$STATE_DIR/resolv.conf.saved"
 CLIENT_BACKUP="$STATE_DIR/resolv.conf.default.saved"
 MAGIC_DNS_IP=100.100.100.100
+UP_OUT="$STATE_DIR/up.out"                  # output of the running `tailscale up`
 
 mkdir -p "$STATE_DIR" "$TS_STATE_DIR" 2>/dev/null
 
@@ -60,6 +62,19 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [tailscale-run] $*" >>"$LOG" 2>/dev/n
 say() { echo "$*"; log "$*"; }          # goes to the agent's pipe AND the log
 
 [ -f "$CONF" ] && . "$CONF"
+
+# Defence in depth: the agent already scrubs whitespace off a pasted auth key
+# (mail clients love to add a leading/trailing space that is invisible in the
+# text field, and `tailscale up` then just says the key is invalid). A conf file
+# written by hand during development can still carry one, so trim here too.
+# Only the ends are trimmed, so a space inside a "file:" path still works.
+while :; do
+    case "$TS_AUTHKEY" in
+        " "*|"	"*)  TS_AUTHKEY=${TS_AUTHKEY#?} ;;
+        *" "|*"	")   TS_AUTHKEY=${TS_AUTHKEY%?} ;;
+        *)           break ;;
+    esac
+done
 
 # ---------------------------------------------------------------- rp_filter --
 # CRITICAL: webOS ships rp_filter=1 (strict) on every interface. In exit-node
@@ -93,6 +108,29 @@ reload_dnsmasq() {
     killall -HUP dnsmasq 2>/dev/null && log "SIGHUP dnsmasq"
 }
 
+# The network's own DNS servers, ignoring ourselves and Tailscale (either can be
+# left in the file by a session that died without cleaning up).
+real_upstreams() {
+    for f in "$DNSMASQ_RESOLV" "$DNS_BACKUP"; do
+        r=$(grep '^nameserver ' "$f" 2>/dev/null | grep -vE ' (127\.|100\.100\.100\.100)')
+        [ -n "$r" ] && { echo "$r"; return; }
+    done
+}
+
+# Run BEFORE `tailscale up`. Unless the tailnet sets its own DNS servers,
+# tailscaled forwards ordinary lookups to whatever /etc/resolv.conf listed before
+# it took over (a symlink to CLIENT_RESOLV). On webOS that is 127.0.0.1 = dnsmasq,
+# which dns_up points back at tailscaled: every lookup then loops until it times
+# out and "the internet doesn't work". So list the real servers there instead.
+dns_prepare() {
+    UPSTREAMS=$(real_upstreams)
+    [ -n "$UPSTREAMS" ] && [ -f "$CLIENT_RESOLV" ] || { log "no upstream DNS found"; return; }
+    [ ! -f "$CLIENT_BACKUP" ] && cp "$CLIENT_RESOLV" "$CLIENT_BACKUP"
+    { grep '^search ' "$CLIENT_BACKUP"; echo "$UPSTREAMS"; } >"$CLIENT_RESOLV.new" 2>/dev/null
+    mv "$CLIENT_RESOLV.new" "$CLIENT_RESOLV"
+    log "fallback DNS: $(echo $UPSTREAMS | sed 's/nameserver //g')"
+}
+
 dns_up() {
     [ ! -f "$DNS_BACKUP" ] && [ -f "$DNSMASQ_RESOLV" ] && cp "$DNSMASQ_RESOLV" "$DNS_BACKUP"
     {
@@ -105,17 +143,19 @@ dns_up() {
     suffix=$("$TAILSCALE" --socket="$SOCK" status --json 2>/dev/null \
              | grep -m1 '"MagicDNSSuffix"' \
              | sed 's/.*"MagicDNSSuffix"[^"]*"\([^"]*\)".*/\1/')
-    if [ -n "$suffix" ] && [ -f "$CLIENT_RESOLV" ]; then
+    # tailscaled re-reads this file on network changes. It skips its own address,
+    # so listing that first keeps private names working without restoring the loop.
+    if [ -f "$CLIENT_RESOLV" ]; then
         [ ! -f "$CLIENT_BACKUP" ] && cp "$CLIENT_RESOLV" "$CLIENT_BACKUP"
-        old=$(grep '^search ' "$CLIENT_RESOLV" 2>/dev/null | head -1 | cut -d' ' -f2-)
+        old=$(grep '^search ' "$CLIENT_BACKUP" 2>/dev/null | head -1 | cut -d' ' -f2-)
+        case " $old " in *" $suffix "*) search="$old" ;; *) search="$suffix${old:+ $old}" ;; esac
         {
-            case " $old " in
-                *" $suffix "*) echo "search $old" ;;
-                *) [ -n "$old" ] && echo "search $suffix $old" || echo "search $suffix" ;;
-            esac
-            grep -v '^search ' "$CLIENT_RESOLV" 2>/dev/null
-        } >"$CLIENT_RESOLV.new" && mv "$CLIENT_RESOLV.new" "$CLIENT_RESOLV"
-        log "search domain += $suffix"
+            [ -n "$suffix$old" ] && echo "search $search"
+            if [ -n "$UPSTREAMS" ]; then echo "nameserver $MAGIC_DNS_IP"; echo "$UPSTREAMS"
+            else grep -v '^search ' "$CLIENT_BACKUP"; fi
+        } >"$CLIENT_RESOLV.new" 2>/dev/null
+        mv "$CLIENT_RESOLV.new" "$CLIENT_RESOLV"
+        log "search domain += ${suffix:-none}"
     fi
     log "DNS upstream -> $MAGIC_DNS_IP"
     reload_dnsmasq
@@ -139,6 +179,8 @@ cleanup() {
     [ "$cleaned" = "1" ] && return
     cleaned=1
     say "TSAGENT-STATE: disconnecting"
+    [ -n "$UP_PID" ] && kill "$UP_PID" 2>/dev/null
+    rm -f "$UP_OUT"
     dns_down
     "$TAILSCALE" --socket="$SOCK" down >/dev/null 2>&1
     [ -n "$TSD_PID" ] && kill "$TSD_PID" 2>/dev/null
@@ -192,13 +234,99 @@ done
 [ -S "$SOCK" ] || { say "TSAGENT-ERROR: tailscaled socket never appeared"; cleanup; }
 
 # ----------------------------------------------------------------- bring up --
-# --timeout is essential: without an auth key (or when the tailnet requires
-# manual device approval) `tailscale up` BLOCKS forever waiting for an
-# interactive login that can never happen on this device, and the command
-# substitution below would never return -- the runner would hang holding a
-# half-configured tunnel. Verified on device.
-set -- up --reset --timeout=45s --hostname="${TS_HOSTNAME:-$(hostname 2>/dev/null || echo webos-touchpad)}"
-[ -n "$TS_AUTHKEY" ]      && set -- "$@" --auth-key="$TS_AUTHKEY"
+# The device's own login (its node key) lives in the state file. The auth key is
+# only a way to CREATE that login, so it is used only when there isn't one:
+#
+#   1. already registered     -> `up` with no key at all
+#   2. not registered, or the login expired, and there is a key -> try the key
+#   3. no key, or the key was refused -> show a sign-in link + QR code, which the
+#      owner opens on a phone or computer. The TouchPad's own browser can't
+#      render Tailscale's sign-in page, but it doesn't have to.
+have_login() {
+    "$TAILSCALE" --socket="$SOCK" status --json 2>/dev/null | grep -q '"HaveNodeKey": *true'
+}
+
+# Last value of a string field in the (indented, one field per line) --json output.
+up_field() {
+    sed -n 's/^[[:space:]]*"'"$1"'": "\(.*\)",*$/\1/p' "$UP_OUT" 2>/dev/null | tail -n 1
+}
+
+# Hand the sign-in link to the agent. Both values end up as HTML in the VPN app,
+# so refuse anything that isn't plainly a URL / a base64 PNG.
+show_login() {
+    case "$1" in
+        https://*|http://*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in *[!A-Za-z0-9:/._?=%~-]*) return 1 ;; esac
+    qr="$2"
+    case "$qr" in data:image/png\;base64,*) ;; *) qr="" ;; esac
+    case "${qr#data:image/png;base64,}" in *[!A-Za-z0-9+/=]*) qr="" ;; esac
+    # Not say(): the link lets whoever opens it claim this device, so keep it
+    # out of the log.
+    echo "TSAGENT-LOGIN: $1 $qr"
+    log "sign-in link shown (qr=$([ -n "$qr" ] && echo yes || echo no))"
+}
+
+# up_watch <stop|show> <args for tailscale...>
+# Runs `tailscale up` in the background and polls it, so a disconnect (SIGTERM)
+# is acted on within a second instead of after `up` gives up.
+# If Tailscale asks for an interactive sign-in: "stop" returns 2 straight away,
+# "show" displays the link and keeps waiting for the owner to approve.
+# Returns 0 = running, 1 = failed (reason in UP_ERR), 2 = needs sign-in.
+LINK_WAIT=60           # seconds to get a link (or an answer) from the server
+SIGNIN_WAIT=600        # seconds the owner then has to approve it
+up_watch() {
+    mode="$1"; shift
+    UP_ERR=""; shown=""; approval=""; t=0; limit=$LINK_WAIT
+    : >"$UP_OUT"; chmod 600 "$UP_OUT" 2>/dev/null
+    "$TAILSCALE" --socket="$SOCK" "$@" >"$UP_OUT" 2>&1 &
+    UP_PID=$!
+    while kill -0 "$UP_PID" 2>/dev/null; do
+        sleep 1; t=$((t + 1))
+        url=$(up_field AuthURL)
+        if [ -n "$url" ] && [ "$url" != "$shown" ]; then
+            if [ "$mode" = "stop" ]; then
+                kill "$UP_PID" 2>/dev/null; wait "$UP_PID" 2>/dev/null; UP_PID=""
+                return 2
+            fi
+            if ! show_login "$url" "$(up_field QR)"; then
+                UP_ERR="The login server sent a sign-in link this app can't show. Use an auth key instead."
+                break
+            fi
+            shown="$url"; t=0; limit=$SIGNIN_WAIT
+        fi
+        if [ -z "$approval" ] && [ "$(up_field BackendState)" = "NeedsMachineAuth" ]; then
+            approval=1; t=0; limit=$SIGNIN_WAIT
+            say "TSAGENT-ERROR: Signed in. An admin still has to approve this device in the Tailscale admin console (Machines). It will connect once approved."
+        fi
+        if [ $t -ge $limit ]; then
+            if [ -n "$approval" ]; then UP_ERR="This device wasn't approved in time. Approve it in the Tailscale admin console, then connect again."
+            elif [ -n "$shown" ]; then  UP_ERR="Sign-in timed out. Connect again to get a new code."
+            else                        UP_ERR="No answer from Tailscale. Check the Wi-Fi connection and try again."
+            fi
+            break
+        fi
+    done
+    if [ -n "$UP_ERR" ]; then
+        kill "$UP_PID" 2>/dev/null; wait "$UP_PID" 2>/dev/null; UP_PID=""
+        return 1
+    fi
+    wait "$UP_PID"; rc=$?; UP_PID=""
+    [ $rc -eq 0 ] && return 0
+    UP_ERR=$(grep -vE '^[[:space:]]*("|[{}]|$)' "$UP_OUT" 2>/dev/null | head -n 1)
+    UP_ERR="${UP_ERR:-tailscale up failed}"
+    return 1
+}
+
+# webOS names devices like "Anna's HP TouchPad", which `tailscale up` refuses
+# outright ("not a valid DNS label"). Turn any name into a valid one.
+dns_label() {
+    printf '%s' "$1" | tr '\n' ' ' | LC_ALL=C sed -e "s/'//g" -e 's/[^A-Za-z0-9-]/-/g' -e 's/--*/-/g' \
+        | cut -c1-63 | sed -e 's/^-*//' -e 's/-*$//'
+}
+NAME=$(dns_label "${TS_HOSTNAME:-$(hostname 2>/dev/null)}")
+set -- up --reset --json --hostname="${NAME:-webos-touchpad}"
 [ -n "$TS_LOGIN_SERVER" ] && set -- "$@" --login-server="$TS_LOGIN_SERVER"
 [ -n "$TS_EXIT_NODE" ]    && set -- "$@" --exit-node="$TS_EXIT_NODE" --exit-node-allow-lan-access
 if [ "$TS_ACCEPT_ROUTES" = "1" ]; then set -- "$@" --accept-routes=true
@@ -207,31 +335,41 @@ else                                   set -- "$@" --accept-routes=false; fi
 # resolver knows the tailnet's upstreams); applying it to the OS is our job.
 if [ "$TS_ACCEPT_DNS" = "1" ]; then set -- "$@" --accept-dns=true
 else                                set -- "$@" --accept-dns=false; fi
+log "tailscale $*"                      # never contains the auth key
 
-# NB: redact for real -- "$*" contains the auth key, and this log is readable by
-# anything on the device. (An earlier version printed "(authkey redacted)" while
-# logging the key verbatim.)
-log "tailscale $(printf '%s' "$*" | sed -e 's/--auth-key=[^ ]*/--auth-key=REDACTED/g' -e 's/--authkey=[^ ]*/--authkey=REDACTED/g')"
-UPOUT=$("$TAILSCALE" --socket="$SOCK" "$@" 2>&1)
-UPRC=$?
-[ -n "$UPOUT" ] && log "up: $UPOUT"
-# Check for an interactive login URL FIRST: when the key is missing/expired/
-# already-used, `up` both prints the URL and exits non-zero (timeout), and the
-# generic handler below would otherwise report the useless first line
-# ("To authenticate, visit:") as the error text.
-case "$UPOUT" in
-    *"To authenticate, visit"*|*"login.tailscale.com/a/"*|*"/a/"*)
-        say "TSAGENT-ERROR: Auth key missing, expired, or already used. Generate a new one in the Tailscale admin console (Settings -> Keys)."
-        cleanup
-        ;;
-esac
+[ "$TS_ACCEPT_DNS" = "1" ] && dns_prepare
 
+UPRC=2
+if have_login; then
+    log "already registered: connecting without an auth key"
+    up_watch stop "$@"; UPRC=$?
+    [ $UPRC -eq 2 ] && log "saved login is no longer valid"
+fi
+# Registering can take most of a minute on a slow connection: say so, rather than
+# leave the user looking at "connecting" with no hint that a code is on its way.
+[ $UPRC -eq 2 ] && say "TSAGENT-WAIT:"
+if [ $UPRC -eq 2 ] && [ -n "$TS_AUTHKEY" ]; then
+    log "registering with the auth key"
+    up_watch stop "$@" --auth-key="$TS_AUTHKEY"; UPRC=$?
+    if [ $UPRC -eq 1 ]; then
+        log "auth key: $UP_ERR"
+        # A refused or unreadable key falls through to the sign-in link. Being
+        # offline doesn't: the link would fail the same way a minute later.
+        case "$UP_ERR" in
+            "No answer from Tailscale"*|"This device wasn't approved"*) ;;
+            *) UPRC=2 ;;
+        esac
+    fi
+fi
+if [ $UPRC -eq 2 ]; then
+    log "asking for an interactive sign-in"
+    up_watch show "$@"; UPRC=$?
+fi
 if [ $UPRC -ne 0 ]; then
-    # Surface the first meaningful line to the agent (it becomes the UI error).
-    msg=$(echo "$UPOUT" | grep -v '^$' | grep -viE '^to authenticate' | head -1)
-    say "TSAGENT-ERROR: ${msg:-tailscale up failed or timed out}"
+    say "TSAGENT-ERROR: ${UP_ERR:-Could not connect to Tailscale.}"
     cleanup
 fi
+rm -f "$UP_OUT"
 
 set_rp_filter                      # tailscale0 exists now
 [ "$TS_ACCEPT_DNS" = "1" ] && dns_up

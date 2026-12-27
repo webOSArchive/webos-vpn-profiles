@@ -70,33 +70,28 @@
     </div>
 
     <div class="card">
-      <h2>1 &middot; GET AN AUTH KEY</h2>
-      <ol>
-        <li>In the Tailscale admin console: <span class="k">Settings</span> &rarr;
-          <span class="k">Keys</span> &rarr; <span class="k">Generate auth key</span>.
-          Leave it non&#8209;ephemeral; <b>reusable</b> is handy.</li>
-        <li>Get the key to your TouchPad. You can do any of the following:
-          <ul class="plain">
-            <li>Save it to <span class="path">/media/internal/tailscale-authkey.txt</span>
-              and leave <b>Auth key</b> empty in step 2</li>
-            <li>E&#8209;mail it to the TouchPad and paste it in</li>
-            <li>Type it in precisely</li>
-          </ul>
-        </li>
-      </ol>
-    </div>
-
-    <div class="card">
-      <h2>2 &middot; ADD IT IN SETTINGS &rarr; VPN</h2>
+      <h2>1 &middot; ADD IT IN SETTINGS &rarr; VPN</h2>
       <ol>
         <li><span class="k">Add Profile</span> &rarr; Type <span class="k">Tailscale</span>.</li>
         <li><span class="k">Server</span>: type anything, e.g. <code>tailscale</code>
           &mdash; webOS requires it, Tailscale ignores it.</li>
-        <li><span class="k">Next</span> &rarr; enter the <b>Auth key</b> (or leave
-          blank if you saved the file), then <span class="k">Save &amp; Connect</span>.</li>
+        <li><span class="k">Next</span> &rarr; leave <b>Auth key</b> blank &rarr;
+          <span class="k">Save &amp; Connect</span>.</li>
       </ol>
-      <p class="note">You can delete the tailscale-authkey.txt once you successfully connect.</p>
       <p class="note"><b>Using Headscale?</b> Put its URL in the <b>Login server</b> field.</p>
+    </div>
+
+    <div class="card">
+      <h2>2 &middot; SIGN IN ON YOUR PHONE</h2>
+      <ol>
+        <li>Scan the QR code with your phone, or open the link on any computer.</li>
+        <li>Sign in and approve. The TouchPad connects by itself.</li>
+      </ol>
+      <p class="note">You only do this once. Tailscale logins expire after 180 days
+        unless you choose <b>Disable key expiry</b> for this device in the admin console.</p>
+      <p class="note"><b>Prefer an auth key?</b> Paste it into <b>Auth key</b>, or save it to
+        <span class="path">/media/internal/tailscale-authkey.txt</span>. It is only used
+        to add the TouchPad, so it can expire afterwards.</p>
     </div>
 
     <div class="card">

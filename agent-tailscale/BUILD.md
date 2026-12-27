@@ -127,8 +127,18 @@ Device log: `/var/log/webos-tailscale-agent.log` (mode 0600; carries both
 - **Answer a deferred disconnect on the runner's `disconnected` marker**, not on
   child-process exit: the daemon unloads the plugin as soon as we report
   disconnected, so `on_run_exit` never fires and the reply is lost.
-- **`tailscale up` needs `--timeout`** or it blocks forever waiting for an
-  interactive login that cannot happen here.
+- **Never wait on `tailscale up` in the foreground**: with no usable login it
+  blocks until someone opens the sign-in link, and the shell can't act on SIGTERM
+  meanwhile. `tailscale-run` runs it in the background and polls its `--json`
+  output, which carries the link (`AuthURL`) and a ready-made PNG (`QR`).
+- **`up --auth-key` never prints a sign-in link**, even if the key is refused. Drop
+  the key and run `up` again to get one.
+- **Keep the sign-in link out of the log.** Whoever opens it can claim the device,
+  and tailscaled logs it too (`AuthURL is ...`).
+- **Don't let tailscaled see 127.0.0.1 as the system DNS.** If the tailnet sets no
+  global nameservers, tailscaled forwards ordinary lookups to the servers it found
+  in `/etc/resolv.conf`. On webOS that is dnsmasq, which we point at tailscaled, so
+  every lookup loops and nothing resolves. `dns_prepare` lists the real servers.
 - **`tailscaled --cleanup` does not reliably remove the ip rules** — delete prefs
   5210/5230/5250/5270 and flush table 52 by hand, or a disconnect leaves the
   device blackholing traffic.

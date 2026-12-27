@@ -1,6 +1,6 @@
 {
   "id": "org.webosarchive.tailscale",
-  "version": "1.78.1",
+  "version": "1.78.5",
   "vendor": "webOS Archive",
   "type": "web",
   "main": "index.html",
@@ -9,5 +9,6 @@
   "miniicon": "miniicon.png",
   "splashicon": "splashicon.png",
   "uiRevision": 2,
-  "noWindow": false
+  "noWindow": false,
+  "removable": false
 }
